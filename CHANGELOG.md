@@ -3,6 +3,11 @@
 All notable changes to `github.com/intyga-dev/verify-go` are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow [SemVer](https://semver.org/).
 
+## [2.4.1]
+
+- Requires `golang.org/x/text` v0.22.0 (was v0.21.0). No change to this module's own code or
+  behaviour.
+
 ## [2.4.0]
 
 - Malformed witnesses are a refusal, never a silently non-verifying witness (audit A-04, 6 Nov 2026):
