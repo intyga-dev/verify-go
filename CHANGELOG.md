@@ -3,6 +3,41 @@
 All notable changes to `github.com/intyga-dev/verify-go` are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow [SemVer](https://semver.org/).
 
+## [2.5.0]
+
+- DIV 1.4.0 / DEWP 1.2.0 hybrid post-quantum witnesses (ADR 032, specification edition 1.5.0),
+  pinned by the shared `postQuantum` section of `verifier-parity-vectors.json` and two new
+  `intentPayloads` in `canonical-vectors.json`. Every existing receipt, leaf and vector verifies
+  exactly as before.
+  - `sigAlg` `ES256+ML-DSA-65` (DIV §4.4.2a): a 2065-byte dual key (P-256 SPKI ‖ ML-DSA-65 SPKI) and
+    a 3373-byte signature (P1363 ECDSA ‖ pure ML-DSA-65 with an empty context), both halves over
+    `"INTYGA-DUAL-SIG-V1:ES256+ML-DSA-65"` ‖ 0x00 ‖ payload and both required. The label is
+    case-sensitive and verified as dual or refused, never retried as ES256. New: `DualSigAlg`,
+    `DualSigTag`, `DualSignatureMessage`, `ParseDualPublicKey(Bytes)`, `IsDualPublicKey`,
+    `EncodeDualPublicKey`, `VerifyDualSignature`, `SignDual`, `VerifyMLDSA65SPKI`,
+    `MLDSASupported`, `MLDSAUnsupportedReason` and the length constants.
+  - `ApprovalRequirement.RequirePostQuantum` (serialized only when true; ordinary intents only, never
+    with a hardware requirement; DIV §5 step 3f after 3e and before the 3d floor) and
+    `RequirementFloor.RequirePostQuantum`. Under it only a verified `ES256+ML-DSA-65` witness counts.
+    Refusal texts `PostQuantumMalformedReason`, `PostQuantumOrdinaryOnlyReason`,
+    `PostQuantumWithHardwareReason`.
+  - Key identity (DIV §4.4.6): a trusted dual key never verifies a plain ES256 witness
+    (`x509.ParsePKIXPublicKey` already refused trailing bytes); quorum and duplicate checks treat a
+    dual key and its P-256 component as one key (`SigningKeyAliasIdentity`); enrolled-device
+    matching stays exact.
+  - DEWP: `ES256+ML-DSA-65` leaves verify from `signedPayload` under the embedded or a
+    caller-trusted key; `ML-DSA-65` anchors (pure, empty context, raw 32-byte digest, exact
+    1974-byte SPKI, 3309-byte signature); `AnchorPolicy.RequiredAlgorithms` (each listed algorithm
+    needs at least one counted anchor; a malformed or unknown entry refuses).
+- ML-DSA-65 comes from the standard library's `crypto/mldsa`, compiled in under a `go1.27` build
+  constraint, so `go.mod` keeps `go 1.21`. A module built with an older toolchain refuses every dual
+  witness, `ML-DSA-65` anchor and `ML-DSA-65` `RequiredAlgorithms` entry with
+  `MLDSAUnsupportedReason`, and reports a dual DEWP leaf as `not_checked` — never skipped, never
+  counted. Build with Go 1.27 or later to verify them.
+- Compatibility: verifiers before 2.5.0 refuse dual witnesses and report dual DEWP leaves as
+  `not_checked`, which fails `RequireSignatures`. Upgrade before relying on receipts or bundles that
+  carry them.
+
 ## [2.4.1]
 
 - Requires `golang.org/x/text` v0.22.0 (was v0.21.0). No change to this module's own code or

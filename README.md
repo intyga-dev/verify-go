@@ -88,6 +88,18 @@ value other than `true`, the field on an offline intent, delegation or agent aut
 together with `RequireHardwareKey` or `AllowedAaguids` are all refused, and the canonical builders
 refuse to emit the last two.
 
+**Hybrid post-quantum witnesses (ADR 032, DIV §4.4.2a).** A witness labelled `ES256+ML-DSA-65`
+carries a 2065-byte dual key (P-256 SPKI ‖ ML-DSA-65 SPKI) and a 3373-byte signature (P1363 ECDSA ‖
+pure ML-DSA-65, empty context) over `"INTYGA-DUAL-SIG-V1:ES256+ML-DSA-65" ‖ 0x00 ‖ payload`; both halves
+must verify. A trusted dual key never verifies a plain `ES256` witness, and its P-256 component never
+verifies a dual one; for quorum counting the two are one key. A signed `requirePostQuantum: true`
+(ordinary intents only, never with a hardware requirement) counts only dual witnesses, and
+`RequirementFloor.RequirePostQuantum` refuses a signed requirement without it. DEWP leaves with the
+dual `sigAlg`, `ML-DSA-65` anchors and `AnchorPolicy.RequiredAlgorithms` are supported too. ML-DSA comes
+from the standard library's `crypto/mldsa`, so it needs a **Go 1.27 or later toolchain**; `go.mod`
+keeps its floor, and a module built with an older toolchain refuses dual witnesses and `ML-DSA-65`
+anchors with `MLDSAUnsupportedReason` (a dual leaf is `not_checked`) — never skips them.
+
 One byte of drift — a swapped target, an appended region — and verification fails, because the signature was over the exact bytes you just recomputed.
 
 ## WebAuthn (passkey) receipts

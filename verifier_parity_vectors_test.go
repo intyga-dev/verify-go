@@ -82,6 +82,14 @@ type parityDoc struct {
 		Delegation     paritySection
 		AgentAuthority paritySection
 	}
+	// PostQuantum is ADR 032 (dual witnesses, requirePostQuantum, ML-DSA-65 anchors), own keys.
+	PostQuantum struct {
+		Keys           []parityKey
+		Approvals      paritySection
+		Delegation     paritySection
+		AgentAuthority paritySection
+		Bundles        struct{ Cases []parityCase }
+	}
 }
 
 func loadParity(t *testing.T) parityDoc {
@@ -134,7 +142,7 @@ func optTime(m map[string]interface{}) VerifyOptions {
 // catch. Every optional field a case carries is asserted in every port.
 func checkSigners(t *testing.T, c parityCase, got []string) {
 	t.Helper()
-	if c.Signers == nil {
+	if c.Signers == nil || (pqFallback && got == nil && c.OK) {
 		return
 	}
 	if len(got) == 0 {
@@ -146,12 +154,36 @@ func checkSigners(t *testing.T, c parityCase, got []string) {
 }
 func checkReason(t *testing.T, c parityCase, reason string) {
 	t.Helper()
+	if pqFallback && strings.Contains(reason, MLDSAUnsupportedReason) {
+		return
+	}
 	if c.ReasonIncludes != "" && !strings.Contains(reason, localizedReason(t, c.ReasonIncludes)) {
 		t.Errorf("%s: reason %q does not contain %q", c.Name, reason, localizedReason(t, c.ReasonIncludes))
 	}
 	if c.Reason != nil && reason != localizedReason(t, *c.Reason) {
 		t.Errorf("%s: reason %q, want exactly %q", c.Name, reason, localizedReason(t, *c.Reason))
 	}
+}
+
+// pqFallback is set while the postQuantum section runs on a build WITHOUT ML-DSA (Go < 1.27). The
+// vectors' verdicts are then checked as an upper bound: a case the vectors refuse must still be
+// refused, and a case they accept may instead be refused ONLY with MLDSAUnsupportedReason (ADR 032
+// decision 9: refuse, never skip). pqUnsupportedRefusals counts those refusals.
+var (
+	pqFallback            bool
+	pqUnsupportedRefusals int
+)
+
+// verdictMismatch reports whether got differs from the case's verdict (see pqFallback).
+func verdictMismatch(c parityCase, got bool, reason string) bool {
+	if !pqFallback || got == c.OK {
+		return got != c.OK
+	}
+	if c.OK && !got && strings.Contains(reason, MLDSAUnsupportedReason) {
+		pqUnsupportedRefusals++
+		return false
+	}
+	return true
 }
 
 // apiNameHints is packages/mcp-schemas/vectors/api-name-hints.json: vector reasons name the
@@ -209,7 +241,7 @@ func parityFloor(raw map[string]interface{}) *RequirementFloor {
 	// The boolean flags go through RequirementFloor's own JSON decoding, so a present non-boolean
 	// flag ("yes", null) reaches the verifier as a malformed floor exactly as in the reference.
 	flags := map[string]interface{}{}
-	for _, key := range []string{"requesterCannotApprove", "requireHardwareKey", "requireEnrolledDevice"} {
+	for _, key := range []string{"requesterCannotApprove", "requireHardwareKey", "requireEnrolledDevice", "requirePostQuantum"} {
 		if value, present := m[key]; present {
 			flags[key] = value
 		}
@@ -294,6 +326,29 @@ func TestVerifierParityVectors(t *testing.T) {
 		runDelegationCases(t, h.Delegation, own)
 		runAuthorityCases(t, h.AgentAuthority, own)
 	})
+	t.Run("postQuantum", func(t *testing.T) {
+		h := d.PostQuantum
+		if len(h.Approvals.Cases) == 0 || len(h.Delegation.Cases) == 0 || len(h.AgentAuthority.Cases) == 0 || len(h.Bundles.Cases) == 0 {
+			t.Fatal("missing postQuantum section")
+		}
+		own := map[string]parityKey{}
+		for _, k := range h.Keys {
+			own[k.ID] = k
+		}
+		pqFallback, pqUnsupportedRefusals = !MLDSASupported(), 0
+		defer func() { pqFallback = false }()
+		runApprovalCases(t, h.Approvals, own)
+		runDelegationCases(t, h.Delegation, own)
+		runAuthorityCases(t, h.AgentAuthority, own)
+		runBundleCases(t, h.Bundles.Cases, own, nil)
+		if pqFallback {
+			// Without ML-DSA every dual-witness acceptance must have become a stated refusal.
+			if pqUnsupportedRefusals == 0 {
+				t.Error("no postQuantum case was refused as unsupported on a build without ML-DSA")
+			}
+			t.Logf("build without ML-DSA: %d accepted postQuantum case(s) refused as unsupported", pqUnsupportedRefusals)
+		}
+	})
 	t.Run("chain", func(t *testing.T) {
 		for _, c := range d.RootsChain.Cases {
 			r := VerifyRootsChain(c.Entries)
@@ -347,14 +402,30 @@ func runBundleCases(t *testing.T, cases []parityCase, keys map[string]parityKey,
 			json.Unmarshal(raw, &o.Anchors)
 		}
 		o.ExternalKeys = externalKeysFrom(c.Options, keys)
+		// postQuantum section: caller signer trust by key id, and requireSignatures.
+		if ids, ok := c.Options["signerKeyIds"].(map[string]interface{}); ok {
+			trustedSigners := map[string][]string{}
+			for did, list := range ids {
+				for _, id := range list.([]interface{}) {
+					trustedSigners[did] = append(trustedSigners[did], keys[id.(string)].SpkiB64)
+				}
+			}
+			o.SignaturePolicy = &AuditSignaturePolicy{TrustedSigners: trustedSigners}
+		}
+		if v, ok := c.Options["requireSignatures"].(bool); ok && v {
+			o.RequireSignatures = true
+		}
 		r := VerifyBundle(b, o)
-		if r.OK != c.OK {
+		// pqFallback: a build without ML-DSA may report LESS than the vectors (an unverified dual
+		// leaf or ML-DSA-65 anchor), never more.
+		lenient := pqFallback && c.OK && !r.OK
+		if r.OK != c.OK && !lenient {
 			t.Errorf("%s: got %v notes=%v", c.Name, r.OK, r.Notes)
 		}
 		if c.WitnessTimes != nil && !reflect.DeepEqual(r.WitnessTimes, c.WitnessTimes) {
 			t.Errorf("%s: witnessTimes %v, want %v", c.Name, r.WitnessTimes, c.WitnessTimes)
 		}
-		if c.VerificationLevel != "" && r.VerificationLevel != c.VerificationLevel {
+		if c.VerificationLevel != "" && r.VerificationLevel != c.VerificationLevel && !pqFallback {
 			t.Errorf("%s level %s", c.Name, r.VerificationLevel)
 		}
 		for key, want := range c.Properties {
@@ -371,7 +442,7 @@ func runBundleCases(t *testing.T, cases []parityCase, keys map[string]parityKey,
 			default:
 				t.Fatalf("unknown property %s", key)
 			}
-			if got != want {
+			if got != want && !(pqFallback && want && !got) {
 				t.Errorf("%s: properties.%s %v, want %v", c.Name, key, got, want)
 			}
 		}
@@ -488,7 +559,7 @@ func runApprovalCases(t *testing.T, sec paritySection, keys map[string]parityKey
 			}
 		}
 		result := VerifyApprovalReceipt(c.Receipt, expected, optTime(mapMerge(sec.Options, c.Options)))
-		if result.OK != c.OK {
+		if verdictMismatch(c, result.OK, result.Reason) {
 			t.Errorf("%s: %v %s", c.Name, result.OK, result.Reason)
 		}
 		checkSigners(t, c, result.Signers)
@@ -541,10 +612,13 @@ func runAuthorityCases(t *testing.T, sec paritySection, keys map[string]parityKe
 			ex.TenantID = &tenant
 		}
 		r, authority := VerifyAgentAuthority(c.Receipt, ex, optTime(mapMerge(sec.Options, c.Options)))
-		if r.OK != c.OK {
+		if verdictMismatch(c, r.OK, r.Reason) {
 			t.Errorf("%s: got %v %s", c.Name, r.OK, r.Reason)
 		}
 		checkReason(t, c, r.Reason)
+		if pqFallback && !r.OK {
+			continue
+		}
 		if c.Signers != nil || c.ActionPatterns != nil {
 			if authority == nil {
 				t.Errorf("%s: no verified authority to inspect", c.Name)
@@ -779,10 +853,13 @@ func runDelegationCases(t *testing.T, sec paritySection, keys map[string]parityK
 			expected.TenantID = &tenant
 		}
 		r, d := VerifyDelegation(c.Receipt, expected, optTime(mapMerge(sec.Options, c.Options)))
-		if r.OK != c.OK {
+		if verdictMismatch(c, r.OK, r.Reason) {
 			t.Errorf("%s: got %v %s", c.Name, r.OK, r.Reason)
 		}
 		checkReason(t, c, r.Reason)
+		if pqFallback && !r.OK {
+			continue
+		}
 		if c.Signers != nil || c.DelegatedTo != nil || c.DelegatedQuorum != nil {
 			if d == nil {
 				t.Errorf("%s: no verified delegation to inspect", c.Name)
